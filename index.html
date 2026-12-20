@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bus Driver</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link href="https://api.mapbox.com/mapbox-gl-js/v3.9.0/mapbox-gl.css" rel="stylesheet">
+<script src="https://api.mapbox.com/mapbox-gl-js/v3.9.0/mapbox-gl.js"></script>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--text:#14181f;--muted:#5f6b7a;--accent:#f5a300;--ink:#1a1300;--ok:#1f8a4c;--bad:#c0392b;--line:#e1e5ea}
+@media (prefers-color-scheme:dark){:root{--bg:#10141a;--card:#1a2029;--text:#eef1f5;--muted:#9aa6b5;--line:#2a323d;--ok:#4cc17f;--bad:#ff7a6b}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:17px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;padding-top:env(safe-area-inset-top,0px)}
+#map{flex:0 0 42%;min-height:220px}
+#panel{flex:1;overflow:auto;padding:10px 12px calc(24px + env(safe-area-inset-bottom,0px))}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px}
+.name{font-weight:650}.meta{color:var(--muted);font-size:15px}
+select{width:100%;padding:12px;font-size:17px;border-radius:10px;border:2px solid var(--line);background:var(--card);color:var(--text)}
+.row{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+.btn{flex:1;min-width:110px;padding:13px;font-size:16px;font-weight:650;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--text);text-align:center;text-decoration:none}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--ink)}
+.btn.ok{background:var(--ok);border-color:var(--ok);color:#fff}
+.chk{display:flex;align-items:center;gap:14px;padding:12px 0;border-top:1px solid var(--line);font-size:19px}
+.chk input{width:32px;height:32px;accent-color:var(--ok);flex:0 0 auto}
+.li{display:flex;gap:10px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}
+.li.done .name{text-decoration:line-through;color:var(--muted)}
+.m{width:34px;height:34px;border-radius:50%;background:var(--accent);color:var(--ink);display:grid;place-items:center;font-weight:700;border:3px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4);flex:0 0 auto}
+.m.ok{background:var(--ok);color:#fff}
+.m.via{background:#fff;color:#14181f;border-color:#14181f}
+.m.end{background:#14181f;color:#fff}
+.err{color:var(--bad);font-size:15px;margin:6px 0}
+details{margin-top:6px}summary{font-weight:650;padding:8px 0}
+ol{padding-left:20px;margin:6px 0}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel"></div>
+<script>
+/* ===== 1. SETTINGS: paste your Mapbox PUBLIC token (starts with pk.) ===== */
+var TOKEN="YOUR_MAPBOX_TOKEN";
+
+/* ===== 2. DATA: sample only. Replace with your own yard, school, stops and students. =====
+   A stop with via:true is a turn point (no students). Add ll:[lng,lat] to skip address lookup. */
+var YARD={name:"Bus yard",addr:"1100 Barton Springs Rd, Austin, TX"};
+var SCHOOL={name:"Lincoln Elementary",addr:"1500 Barton Springs Rd, Austin, TX"};
+var KIDS={1:"Ava Johnson",2:"Liam Chen",3:"Sofia Garcia",4:"Noah Williams",5:"Mia Patel",6:"Ethan Brown"};
+var ROUTES=[
+ {id:"12am",name:"Route 12",type:"AM",stops:[
+  {name:"Maple St & 3rd Ave",addr:"600 Congress Ave, Austin, TX",kids:[1,2]},
+  {name:"Turn point: loop",addr:"800 Brazos St, Austin, TX",via:true},
+  {name:"Oak Park Entrance",addr:"2100 S Lamar Blvd, Austin, TX",kids:[3,4]},
+  {name:"Cedar Ln & Elm Ct",addr:"1200 S 1st St, Austin, TX",kids:[5,6]}]},
+ {id:"12pm",name:"Route 12",type:"PM",stops:[
+  {name:"Cedar Ln & Elm Ct",addr:"1200 S 1st St, Austin, TX",kids:[5,6]},
+  {name:"Oak Park Entrance",addr:"2100 S Lamar Blvd, Austin, TX",kids:[3,4]},
+  {name:"Maple St & 3rd Ave",addr:"600 Congress Ave, Austin, TX",kids:[1,2]}]}
+];
+
+/* ===== App code ===== */
+var KEY="busdriver-mapbox-v1",ST={sel:0,done:{},chk:{}},ask=false;
+try{var sv=JSON.parse(localStorage.getItem(KEY)||"null");if(sv){ST.sel=sv.sel||0;ST.done=sv.done||{};ST.chk=sv.chk||{}}}catch(e){}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(ST))}catch(e){}}
+function esc(t){return String(t==null?"":t).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+function R(){return ROUTES[ST.sel]||ROUTES[0]}
+function pts(r){return r.type==="PM"?[SCHOOL].concat(r.stops,[YARD]):[YARD].concat(r.stops,[SCHOOL])}
+var map,markers=[],info={err:[],steps:[],dist:0,dur:0};
+
+function geocode(p){
+ if(p.ll)return Promise.resolve(p.ll);
+ if(!p.addr)return Promise.resolve(null);
+ var k="geo:"+p.addr;
+ try{var c=localStorage.getItem(k);if(c)return Promise.resolve(JSON.parse(c))}catch(e){}
+ return fetch("https://api.mapbox.com/geocoding/v5/mapbox.places/"+encodeURIComponent(p.addr)+".json?limit=1&access_token="+TOKEN)
+  .then(function(r){return r.json()}).then(function(j){var f=j.features&&j.features[0];if(!f)return null;try{localStorage.setItem(k,JSON.stringify(f.center))}catch(e){}return f.center}).catch(function(){return null});
+}
+async function draw(c){
+ var line=[],i=0;
+ while(i<c.length-1){
+  var end=Math.min(i+24,c.length-1),ch=c.slice(i,end+1);i=end;
+  var u="https://api.mapbox.com/directions/v5/mapbox/driving/"+ch.map(function(x){return x.join(",")}).join(";")+"?geometries=geojson&overview=full&steps=true&access_token="+TOKEN;
+  var j=await(await fetch(u)).json();
+  if(!j.routes||!j.routes[0])throw new Error(j.message||j.code||"no route");
+  var rt=j.routes[0];line=line.concat(rt.geometry.coordinates);info.dist+=rt.distance;info.dur+=rt.duration;
+  rt.legs.forEach(function(l){l.steps.forEach(function(s){info.steps.push(s.maneuver.instruction)})});
+ }
+ map.getSource("route").setData({type:"Feature",geometry:{type:"LineString",coordinates:line}});
+}
+function clearMap(){
+ markers.forEach(function(m){m.mk.remove()});markers=[];
+ if(map.getSource("route"))map.getSource("route").setData({type:"FeatureCollection",features:[]});
+}
+function addMarker(p,label,cls,si){
+ var el=document.createElement("div");el.className="m "+cls;el.textContent=label;
+ var mk=new mapboxgl.Marker({element:el,draggable:true}).setLngLat(p._ll).addTo(map);
+ mk.on("dragend",function(){var l=mk.getLngLat();try{localStorage.setItem("geo:"+p.addr,JSON.stringify([l.lng,l.lat]))}catch(e){}load()});
+ markers.push({mk:mk,el:el,si:si,cls:cls,label:label});
+}
+function paint(){var r=R();markers.forEach(function(m){if(m.si>=0)m.el.className="m "+m.cls+(ST.done[r.id+":"+m.si]?" ok":"")})}
+async function load(){
+ var r=R(),P=pts(r);info={err:[],steps:[],dist:0,dur:0};
+ clearMap();render();
+ var ll=await Promise.all(P.map(geocode)),ok=[];
+ P.forEach(function(p,i){p._ll=ll[i];if(ll[i])ok.push(p);else info.err.push(p.name)});
+ var n=0;
+ P.forEach(function(p,i){
+  if(!p._ll)return;
+  if(i===0)addMarker(p,"\u25B6","end",-1);
+  else if(i===P.length-1)addMarker(p,"\u25A0","end",-1);
+  else if(p.via)addMarker(p,"\u21AA","via",i-1);
+  else{n++;addMarker(p,String(n),"",i-1)}
+ });
+ if(ok.length>1){try{await draw(ok.map(function(p){return p._ll}))}catch(e){info.err.push("route ("+e.message+")")}}
+ if(ok.length){var b=new mapboxgl.LngLatBounds();ok.forEach(function(p){b.extend(p._ll)});map.fitBounds(b,{padding:50,maxZoom:15})}
+ paint();render();
+}
+function render(){
+ var r=R(),p=document.getElementById("panel"),h="";
+ h+='<div class="card"><select data-sel>'+ROUTES.map(function(x,i){return'<option value="'+i+'"'+(i===ST.sel?" selected":"")+'>'+esc(x.name)+" ("+x.type+")</option>"}).join("")+'</select>';
+ if(info.dist)h+='<div class="meta" style="margin-top:8px">'+(info.dist/1609.34).toFixed(1)+' mi, about '+Math.round(info.dur/60)+' min of driving (car routing, not a bus profile)</div>';
+ if(info.err.length)h+='<div class="err">Could not place: '+esc(info.err.join(", "))+'. Check the address, or drag a pin to fix it.</div>';
+ h+='</div>';
+ var nums=[],n=0,nx=-1,total=0;
+ r.stops.forEach(function(s,i){if(s.via)nums.push("\u21AA");else{n++;total++;nums.push(n);if(nx<0&&!ST.done[r.id+":"+i])nx=i}});
+ var verb=r.type==="PM"?"dropped off":"on the bus";
+ if(nx>=0){
+  var s=r.stops[nx];
+  h+='<div class="card"><div class="meta">Next stop '+nums[nx]+' of '+total+'</div><div class="name" style="font-size:20px">'+esc(s.name)+'</div><div class="meta">'+esc(s.addr)+' \u00b7 tick students '+verb+'</div>';
+  (s.kids||[]).forEach(function(k){h+='<label class="chk"><input type="checkbox" data-k="'+r.id+":"+k+'"'+(ST.chk[r.id+":"+k]?" checked":"")+'><span class="name">'+esc(KIDS[k])+'</span></label>'});
+  h+='<div class="row"><button class="btn" data-act="fly" data-i="'+nx+'">Show on map</button><a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&travelmode=driving&destination='+encodeURIComponent(s.addr)+'">Google Maps</a></div>';
+  h+='<div class="row"><button class="btn ok" data-act="done" data-i="'+nx+'">Stop finished</button></div></div>';
+ }else{
+  var e=pts(r)[pts(r).length-1];
+  h+='<div class="card"><div class="name">All stops finished</div><div class="meta">Continue to '+esc(e.name)+'.</div><div class="row"><a class="btn pri" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&travelmode=driving&destination='+encodeURIComponent(e.addr)+'">Navigate to '+esc(e.name)+'</a></div></div>';
+ }
+ h+='<div class="card"><div class="name">All stops</div>';
+ r.stops.forEach(function(s,i){
+  var d=ST.done[r.id+":"+i];
+  h+='<div class="li '+(d?"done":"")+'"><div class="m '+(s.via?"via":d?"ok":"")+'" style="width:30px;height:30px">'+(d&&!s.via?"\u2713":nums[i])+'</div><div style="flex:1"><div class="name">'+esc(s.name)+'</div><div class="meta">'+(s.via?"Turn point":(s.kids||[]).length+" students")+'</div></div>'+
+   '<button class="btn" style="flex:0 0 auto;min-width:0;padding:9px 12px" data-act="fly" data-i="'+i+'">Map</button>'+
+   (s.via?'':'<button class="btn" style="flex:0 0 auto;min-width:0;padding:9px 12px" data-act="done" data-i="'+i+'">'+(d?"Undo":"Done")+'</button>')+'</div>';
+ });
+ h+='</div>';
+ if(info.steps.length)h+='<div class="card"><details><summary>Directions ('+info.steps.length+' steps)</summary><ol>'+info.steps.map(function(t){return'<li>'+esc(t)+'</li>'}).join("")+'</ol></details></div>';
+ h+='<div class="row">'+(ask?'<button class="btn" data-act="no">Cancel</button><button class="btn pri" data-act="yes">Yes, reset check-ins</button>':'<button class="btn" data-act="ask">Reset check-ins</button>')+'</div>';
+ p.innerHTML=h;
+}
+document.getElementById("panel").addEventListener("click",function(e){
+ var b=e.target.closest("[data-act]");if(!b)return;
+ var a=b.dataset.act,i=Number(b.dataset.i),r=R();
+ if(a==="fly"){var s=pts(r)[i+1];if(s&&s._ll)map.flyTo({center:s._ll,zoom:16});return}
+ if(a==="done"){var k=r.id+":"+i;if(ST.done[k])delete ST.done[k];else{ST.done[k]=1;var nx2=r.stops.findIndex(function(s,j){return !s.via&&!ST.done[r.id+":"+j]});if(nx2>=0){var t=pts(r)[nx2+1];if(t&&t._ll)map.flyTo({center:t._ll,zoom:15})}}}
+ else if(a==="ask")ask=true;
+ else if(a==="no")ask=false;
+ else if(a==="yes"){ST.done={};ST.chk={};ask=false}
+ save();paint();render();
+});
+document.getElementById("panel").addEventListener("change",function(e){
+ var c=e.target;
+ if(c.dataset.sel!==undefined){ST.sel=Number(c.value);save();load();return}
+ if(c.dataset.k){if(c.checked)ST.chk[c.dataset.k]=1;else delete ST.chk[c.dataset.k];save()}
+});
+if(TOKEN==="pk.eyJ1IjoieG9kcml2ZXIiLCJhIjoiY214dnFwcnA1MTZlaTJ6cTY0d3JxZzhvNSJ9.ju8OC61_X6vEiGYDw_l3lg"){
+ document.getElementById("map").innerHTML='<div style="padding:16px">Add your Mapbox public token (starts with pk.) near the top of this file, in the line that says TOKEN.</div>';
+ document.getElementById("panel").innerHTML="";
+}else{
+ mapboxgl.accessToken=TOKEN;
+ map=new mapboxgl.Map({container:"map",style:"mapbox://styles/mapbox/streets-v12",center:[-97.74,30.27],zoom:11});
+ map.addControl(new mapboxgl.NavigationControl({showCompass:false}),"top-right");
+ map.addControl(new mapboxgl.GeolocateControl({positionOptions:{enableHighAccuracy:true},trackUserLocation:true,showUserHeading:true}),"top-right");
+ map.on("load",function(){
+  map.addSource("route",{type:"geojson",data:{type:"FeatureCollection",features:[]}});
+  map.addLayer({id:"route",type:"line",source:"route",layout:{"line-cap":"round","line-join":"round"},paint:{"line-color":"#1d6fe0","line-width":6,"line-opacity":0.85}});
+  load();
+ });
+}
+</script>
+</body>
+</html>
